@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 from typing import Any
 
-from .errors import ClientError
+from .errors import ClientError, ClientTimeoutError
 from .server import PROTOCOL_VERSION
 
 
@@ -22,20 +22,53 @@ class MCPClient:
         self.client_version = client_version
         self.default_timeout = default_timeout
         self._ids = itertools.count(1)
+        self._last_request_id: int | None = None
         self.server_info: dict[str, Any] = {}
         self.capabilities: dict[str, Any] = {}
 
+    @property
+    def last_request_id(self) -> int | None:
+        """Id of the most recent request sent (for use with cancel())."""
+        return self._last_request_id
+
+    def cancel(self, request_id: int, reason: str | None = None) -> None:
+        """Ask the server to abandon an in-flight request.
+
+        Sends ``notifications/cancelled``. Because requests here are
+        synchronous, call this from another thread while the request
+        runs, or rely on the automatic cancellation sent when a
+        request times out. Cancelling a finished/unknown id is a
+        harmless no-op on the server.
+        """
+        params: dict[str, Any] = {"requestId": request_id}
+        if reason is not None:
+            params["reason"] = reason
+        self.transport.notify(
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params}
+        )
+
     def _request(self, method: str, params: dict[str, Any] | None = None,
                  timeout: float | None = None) -> Any:
+        request_id = next(self._ids)
+        self._last_request_id = request_id
         payload = {
             "jsonrpc": "2.0",
-            "id": next(self._ids),
+            "id": request_id,
             "method": method,
             "params": params or {},
         }
-        response = self.transport.request(
-            payload, timeout=self.default_timeout if timeout is None else timeout
-        )
+        try:
+            response = self.transport.request(
+                payload, timeout=self.default_timeout if timeout is None else timeout
+            )
+        except ClientTimeoutError:
+            # Tell the server to stop work we are no longer waiting
+            # for; best-effort, never mask the timeout itself.
+            try:
+                self.cancel(request_id, reason="client request timed out")
+            except Exception:
+                pass
+            raise
         if not isinstance(response, dict):
             raise ClientError(-32603, f"malformed response: {response!r}")
         if "error" in response:

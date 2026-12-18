@@ -14,6 +14,8 @@ class ErrorCode:
     # Implementation-defined server errors live in -32099..-32000.
     RESOURCE_NOT_FOUND = -32002
     NOT_INITIALIZED = -32001
+    # MCP's implementation-defined code for a cancelled request.
+    REQUEST_CANCELLED = -32800
 
 
 class JsonRpcError(Exception):

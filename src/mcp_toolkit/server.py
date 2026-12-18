@@ -2,26 +2,34 @@
 
 Implements a deliberate subset of the protocol over JSON-RPC 2.0:
 ``initialize`` handshake, ``ping``, ``tools/list``, ``tools/call``,
-``resources/list``, ``resources/read``, ``prompts/list`` and
-``prompts/get``. Sampling, roots, elicitation, subscriptions and
-list-changed notifications are out of scope (see README limitations).
+``resources/list``, ``resources/read``, ``prompts/list``,
+``prompts/get`` and ``notifications/cancelled`` (cooperative request
+cancellation; see :mod:`mcp_toolkit.cancellation`). Sampling, roots,
+elicitation, subscriptions and list-changed notifications are out
+of scope (see README limitations).
 """
 
 from __future__ import annotations
 
+import inspect
 import json
+import threading
 import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from .cancellation import CancellationToken, RequestCancelledError
 from .errors import ErrorCode, JsonRpcError
 from .validation import validate
 
 PROTOCOL_VERSION = "2024-11-05"
 
-ToolHandler = Callable[[dict[str, Any]], Any]
-ResourceHandler = Callable[[], str]
-PromptHandler = Callable[[dict[str, str]], list[dict[str, Any]]]
+# Handlers may optionally declare one extra trailing parameter to
+# receive the request's CancellationToken; one-argument handlers keep
+# working unchanged.
+ToolHandler = Callable[..., Any]
+ResourceHandler = Callable[..., str]
+PromptHandler = Callable[..., list[dict[str, Any]]]
 
 
 @dataclass
@@ -89,6 +97,11 @@ class MCPServer:
         self._resources: dict[str, Resource] = {}
         self._prompts: dict[str, Prompt] = {}
         self._resource_reader: Callable[[str], dict[str, Any]] | None = None
+        # In-flight request id -> tokens (a list: ids should be unique
+        # per client, but duplicates cancel together rather than leak).
+        self._inflight: dict[Any, list[CancellationToken]] = {}
+        self._inflight_lock = threading.Lock()
+        self._local = threading.local()
         self.initialized = False
         self.client_info: dict[str, Any] = {}
 
@@ -150,6 +163,41 @@ class MCPServer:
         self._prompts[name] = prompt
         return prompt
 
+    # -- cancellation -------------------------------------------------------
+    def cancel_request(self, request_id: Any, reason: str | None = None) -> bool:
+        """Cancel an in-flight request by id.
+
+        Returns True if a live request was signalled. Unknown or
+        already-finished ids are a no-op returning False, matching
+        the protocol rule that a cancellation may cross a response
+        in flight. This is what the ``notifications/cancelled``
+        handler calls; embedding code may call it directly.
+        """
+        with self._inflight_lock:
+            tokens = list(self._inflight.get(request_id, ()))
+        signalled = [token.cancel(reason) for token in tokens]
+        return any(signalled)
+
+    def cancellation_token(self) -> CancellationToken | None:
+        """Token for the request executing on this thread, if any."""
+        return getattr(self._local, "token", None)
+
+    @staticmethod
+    def _call_handler(handler: Callable[..., Any], args: tuple, token: CancellationToken) -> Any:
+        """Call ``handler(*args)``, appending ``token`` if it accepts it."""
+        try:
+            params = list(inspect.signature(handler).parameters.values())
+        except (TypeError, ValueError):  # some callables have no signature
+            return handler(*args)
+        positional = [
+            p for p in params
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        accepts_token = len(positional) > len(args) or any(
+            p.kind is p.VAR_POSITIONAL for p in params
+        )
+        return handler(*args, token) if accepts_token else handler(*args)
+
     # -- JSON-RPC entry point ---------------------------------------------
     def handle_message(self, message: Any) -> Any:
         """Handle one request/notification, or a batch (list) of them.
@@ -169,6 +217,17 @@ class MCPServer:
             return self._error(None, ErrorCode.INVALID_REQUEST, "request must be an object")
         request_id = message.get("id")
         is_notification = "id" not in message
+        token = CancellationToken()
+        registered = (
+            not is_notification
+            and isinstance(request_id, (str, int))
+            and not isinstance(request_id, bool)
+        )
+        if registered:
+            with self._inflight_lock:
+                self._inflight.setdefault(request_id, []).append(token)
+        previous_token = getattr(self._local, "token", None)
+        self._local.token = token
         try:
             if message.get("jsonrpc") != "2.0":
                 raise JsonRpcError(ErrorCode.INVALID_REQUEST, "jsonrpc must be '2.0'")
@@ -179,6 +238,17 @@ class MCPServer:
             if not isinstance(params, dict):
                 raise JsonRpcError(ErrorCode.INVALID_PARAMS, "params must be an object")
             result = self._dispatch(method, params)
+            # Cancellation that landed while a non-cooperative handler
+            # ran still wins over its result: the client has already
+            # abandoned this request.
+            token.raise_if_cancelled()
+        except RequestCancelledError as exc:
+            if is_notification:
+                return None
+            return self._error(
+                request_id, ErrorCode.REQUEST_CANCELLED,
+                str(exc), {"reason": exc.reason} if exc.reason else None,
+            )
         except JsonRpcError as exc:
             if is_notification:
                 return None
@@ -188,6 +258,15 @@ class MCPServer:
             if is_notification:
                 return None
             return self._error(request_id, ErrorCode.INTERNAL_ERROR, "internal error")
+        finally:
+            self._local.token = previous_token
+            if registered:
+                with self._inflight_lock:
+                    tokens = self._inflight.get(request_id, [])
+                    if token in tokens:
+                        tokens.remove(token)
+                    if not tokens:
+                        self._inflight.pop(request_id, None)
         if is_notification:
             return None
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
@@ -205,6 +284,8 @@ class MCPServer:
             return self._initialize(params)
         if method == "notifications/initialized":
             return {}
+        if method == "notifications/cancelled":
+            return self._cancelled(params)
         if method == "ping":
             return {}
         if not self.initialized:
@@ -224,6 +305,20 @@ class MCPServer:
         if handler is None:
             raise JsonRpcError(ErrorCode.METHOD_NOT_FOUND, f"unknown method: {method}")
         return handler(params)
+
+    def _cancelled(self, params: dict[str, Any]) -> dict[str, Any]:
+        if "requestId" not in params:
+            raise JsonRpcError(
+                ErrorCode.INVALID_PARAMS,
+                "notifications/cancelled requires params.requestId",
+            )
+        reason = params.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            raise JsonRpcError(
+                ErrorCode.INVALID_PARAMS, "cancellation reason must be a string"
+            )
+        self.cancel_request(params["requestId"], reason)
+        return {}
 
     def _initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         self.client_info = params.get("clientInfo") or {}
@@ -256,8 +351,11 @@ class MCPServer:
                 f"invalid arguments for tool '{name}'",
                 data={"validationErrors": errors},
             )
+        token = self.cancellation_token() or CancellationToken()
         try:
-            value = tool.handler(arguments)
+            value = self._call_handler(tool.handler, (arguments,), token)
+        except RequestCancelledError:
+            raise  # protocol event, not a tool execution failure
         except Exception as exc:
             # Tool execution failures are results with isError, not protocol
             # errors, so the model/client can see and react to them.
@@ -273,9 +371,11 @@ class MCPServer:
             raise JsonRpcError(ErrorCode.INVALID_PARAMS, "uri must be a non-empty string")
         resource = self._resources.get(uri)
         if resource is not None:
+            token = self.cancellation_token() or CancellationToken()
+            text = self._call_handler(resource.handler, (), token)
             return {
                 "contents": [
-                    {"uri": uri, "mimeType": resource.mime_type, "text": resource.handler()}
+                    {"uri": uri, "mimeType": resource.mime_type, "text": text}
                 ]
             }
         if self._resource_reader is not None:
@@ -306,4 +406,6 @@ class MCPServer:
                 f"missing required prompt arguments: {', '.join(missing)}",
                 data={"missing": missing},
             )
-        return {"description": prompt.description, "messages": prompt.handler(arguments)}
+        token = self.cancellation_token() or CancellationToken()
+        messages = self._call_handler(prompt.handler, (arguments,), token)
+        return {"description": prompt.description, "messages": messages}

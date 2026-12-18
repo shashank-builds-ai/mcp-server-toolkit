@@ -3,12 +3,14 @@
 A Model Context Protocol (MCP) style **server + client toolkit built from
 scratch in pure Python** — JSON-RPC 2.0 core, `initialize` capability
 handshake, tools with JSON-Schema-validated inputs, resources, prompts,
-stdio and HTTP transports, and a client SDK with request timeouts.
+stdio and HTTP transports, cooperative request cancellation, and a
+client SDK with request timeouts.
 Zero runtime dependencies; everything runs offline.
 
 > **Honest scope:** this implements a deliberate, tested *subset* of the
 > protocol — `initialize`, `ping`, `tools/list`, `tools/call`,
-> `resources/list`, `resources/read`, `prompts/list`, `prompts/get` —
+> `resources/list`, `resources/read`, `prompts/list`, `prompts/get`,
+> plus `notifications/cancelled` —
 > speaking protocol version `2024-11-05`. It does **not** claim full MCP
 > spec compliance: sampling, roots, elicitation, resource subscriptions,
 > list-changed notifications, and the streamable-HTTP session/SSE
@@ -66,7 +68,7 @@ Design choices worth noting:
 ```bash
 pip install -e ".[dev]"     # or just use PYTHONPATH=src, no deps needed
 mcp-toolkit demo            # offline client <-> server demo
-python -m pytest -q         # 46 tests
+python -m pytest -q         # 57 tests
 ```
 
 Serve the example server the way an MCP host would launch it:
@@ -107,6 +109,36 @@ Swap `InProcessTransport` for `StdioClientTransport(["mcp-toolkit",
 `HttpClientTransport("http://127.0.0.1:8765")` — the client code is
 identical, including per-request `timeout=` enforcement.
 
+## Request cancellation
+
+A client can abandon an in-flight request with the protocol's
+`notifications/cancelled` notification. Cancellation is cooperative
+(Python threads can't be killed safely): the server tracks in-flight
+request ids and hands each handler a `CancellationToken` — declare a
+second handler parameter to receive it, or call
+`server.cancellation_token()` from inside a handler. One-argument
+handlers keep working unchanged.
+
+```python
+@server.tool("slow_search", "Search slowly", {...})
+def slow_search(args, token):
+    for chunk in chunks:
+        token.raise_if_cancelled()   # raises RequestCancelledError
+        process(chunk)
+    return "done"
+```
+
+A cancelled request gets a JSON-RPC error with code `-32800`
+(`ErrorCode.REQUEST_CANCELLED`), not an `isError` tool result —
+cancellation is a protocol event, not a tool failure. It also wins
+over a non-cooperative handler's result if it landed mid-flight.
+Cancelling an unknown or already-finished id is a harmless no-op.
+On the client, `client.cancel(request_id, reason=...)` sends the
+notification (call it from another thread while a request runs;
+`client.last_request_id` names the latest request), and a request
+that times out automatically sends a cancellation for its own id so
+the server stops work nobody is waiting for.
+
 ## Demo transcript (real run)
 
 `mcp-toolkit demo` — client and example server in one process, sample
@@ -133,7 +165,7 @@ prompts/list -> ['summarize', 'code_review']
 tools/call calculator 1/0 -> isError=True: ZeroDivisionError: float division by zero
 ```
 
-## What's tested (46 tests)
+## What's tested (57 tests)
 
 - Handshake ordering (tools before `initialize` → `-32001`), capability
   shape, notifications producing no response, batch requests, malformed
@@ -141,6 +173,10 @@ tools/call calculator 1/0 -> isError=True: ZeroDivisionError: float division by 
 - Tool listing/calling, unknown tools, schema validation failures with
   structured details, execution errors as `isError` results.
 - Resources and prompts, including missing-argument errors.
+- Cancellation: token semantics, a cooperative tool cancelled from
+  another thread via `notifications/cancelled`, cancellation winning
+  over a non-cooperative handler, unknown/finished-id no-ops, client
+  `cancel()` and timeout-triggered auto-cancellation.
 - All three transports for real: in-process with timeout enforcement,
   stdio against an actual subprocess, HTTP against a live localhost
   server (round-trip, `/health`, 404s).
@@ -160,6 +196,10 @@ tools/call calculator 1/0 -> isError=True: ZeroDivisionError: float division by 
   server-initiated requests/notifications).
 - In-process timeouts abandon the worker thread; a hung handler keeps
   running in the background (Python threads can't be killed safely).
+  Cancellation is cooperative for the same reason — handlers must poll
+  their token — and over stdio it can only be read between requests,
+  since that transport serves one message at a time; it is fully
+  effective in-process and over the threaded HTTP transport.
 
 ## License
 
