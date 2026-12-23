@@ -14,12 +14,20 @@ from __future__ import annotations
 import inspect
 import json
 import threading
+import time
 import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .cancellation import CancellationToken, RequestCancelledError
 from .errors import ErrorCode, JsonRpcError
+from .metrics import (
+    OUTCOME_CANCELLED,
+    OUTCOME_ERROR,
+    OUTCOME_OK,
+    OUTCOME_TOOL_ERROR,
+    ServerMetrics,
+)
 from .validation import validate
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -90,9 +98,21 @@ def _text_content(value: Any) -> list[dict[str, Any]]:
 class MCPServer:
     """Registry + JSON-RPC dispatcher. Transport-agnostic by design."""
 
-    def __init__(self, name: str = "mcp-server-toolkit", version: str = "0.1.0") -> None:
+    def __init__(
+        self,
+        name: str = "mcp-server-toolkit",
+        version: str = "0.1.0",
+        *,
+        max_audit_events: int = 1000,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """``max_audit_events`` bounds the audit trail (0 = counters
+        only); ``clock`` is injectable for deterministic duration
+        metrics in tests. See :mod:`mcp_toolkit.metrics`."""
         self.name = name
         self.version = version
+        self._metrics = ServerMetrics(max_audit_events=max_audit_events)
+        self._clock = clock
         self._tools: dict[str, Tool] = {}
         self._resources: dict[str, Resource] = {}
         self._prompts: dict[str, Prompt] = {}
@@ -182,6 +202,24 @@ class MCPServer:
         """Token for the request executing on this thread, if any."""
         return getattr(self._local, "token", None)
 
+    # -- observability ------------------------------------------------------
+    def metrics(self) -> dict[str, Any]:
+        """Aggregate request metrics snapshot (JSON-able copy).
+
+        Totals by outcome plus per-method and per-tool counts, error
+        splits, and mean/max durations. See
+        :mod:`mcp_toolkit.metrics`; no params/arguments are recorded.
+        """
+        return self._metrics.snapshot()
+
+    def audit_log(self, limit: int | None = None) -> list[dict[str, Any]]:
+        """Retained audit events, oldest first (``limit`` = most recent)."""
+        return self._metrics.audit_log(limit)
+
+    def reset_metrics(self) -> None:
+        """Clear metrics counters and the audit trail."""
+        self._metrics.reset()
+
     @staticmethod
     def _call_handler(handler: Callable[..., Any], args: tuple, token: CancellationToken) -> Any:
         """Call ``handler(*args)``, appending ``token`` if it accepts it."""
@@ -207,70 +245,125 @@ class MCPServer:
         """
         if isinstance(message, list):
             if not message:
+                self._metrics.record(
+                    method=None, tool=None, request_id=None, notification=False,
+                    outcome=OUTCOME_ERROR, error_code=ErrorCode.INVALID_REQUEST,
+                    duration_ms=0.0,
+                )
                 return self._error(None, ErrorCode.INVALID_REQUEST, "empty batch")
             responses = [r for r in (self.handle_message(m) for m in message) if r is not None]
             return responses or None
         return self._handle_single(message)
 
     def _handle_single(self, message: Any) -> dict[str, Any] | None:
-        if not isinstance(message, dict):
-            return self._error(None, ErrorCode.INVALID_REQUEST, "request must be an object")
-        request_id = message.get("id")
-        is_notification = "id" not in message
-        token = CancellationToken()
-        registered = (
-            not is_notification
-            and isinstance(request_id, (str, int))
-            and not isinstance(request_id, bool)
-        )
-        if registered:
-            with self._inflight_lock:
-                self._inflight.setdefault(request_id, []).append(token)
-        previous_token = getattr(self._local, "token", None)
-        self._local.token = token
+        start = self._clock()
+        # Best-effort audit identity, extracted before validation so
+        # malformed messages are audited too. Params/arguments are
+        # never recorded (see mcp_toolkit.metrics).
+        method: str | None = None
+        tool: str | None = None
+        request_id: Any = None
+        response_id: Any = None  # echoed verbatim, as before metrics existed
+        is_notification = False
+        if isinstance(message, dict):
+            raw_method = message.get("method")
+            method = raw_method if isinstance(raw_method, str) and raw_method else None
+            is_notification = "id" not in message
+            raw_id = message.get("id")
+            response_id = raw_id
+            if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool):
+                request_id = raw_id
+            params = message.get("params")
+            if method == "tools/call" and isinstance(params, dict):
+                raw_tool = params.get("name")
+                tool = raw_tool if isinstance(raw_tool, str) and raw_tool else None
+        outcome = OUTCOME_OK
+        error_code: int | None = None
+        response: dict[str, Any] | None = None
         try:
-            if message.get("jsonrpc") != "2.0":
-                raise JsonRpcError(ErrorCode.INVALID_REQUEST, "jsonrpc must be '2.0'")
-            method = message.get("method")
-            if not isinstance(method, str) or not method:
-                raise JsonRpcError(ErrorCode.INVALID_REQUEST, "method must be a non-empty string")
-            params = message.get("params") or {}
-            if not isinstance(params, dict):
-                raise JsonRpcError(ErrorCode.INVALID_PARAMS, "params must be an object")
-            result = self._dispatch(method, params)
-            # Cancellation that landed while a non-cooperative handler
-            # ran still wins over its result: the client has already
-            # abandoned this request.
-            token.raise_if_cancelled()
-        except RequestCancelledError as exc:
-            if is_notification:
-                return None
-            return self._error(
-                request_id, ErrorCode.REQUEST_CANCELLED,
-                str(exc), {"reason": exc.reason} if exc.reason else None,
+            if not isinstance(message, dict):
+                raise JsonRpcError(
+                    ErrorCode.INVALID_REQUEST, "request must be an object"
+                )
+            token = CancellationToken()
+            registered = (
+                not is_notification
+                and isinstance(message.get("id"), (str, int))
+                and not isinstance(message.get("id"), bool)
             )
-        except JsonRpcError as exc:
-            if is_notification:
-                return None
-            return self._error(request_id, exc.code, exc.message, exc.data)
-        except Exception:  # pragma: no cover - defensive guard
-            traceback.print_exc()
-            if is_notification:
-                return None
-            return self._error(request_id, ErrorCode.INTERNAL_ERROR, "internal error")
-        finally:
-            self._local.token = previous_token
             if registered:
                 with self._inflight_lock:
-                    tokens = self._inflight.get(request_id, [])
-                    if token in tokens:
-                        tokens.remove(token)
-                    if not tokens:
-                        self._inflight.pop(request_id, None)
-        if is_notification:
-            return None
-        return {"jsonrpc": "2.0", "id": request_id, "result": result}
-
+                    self._inflight.setdefault(message["id"], []).append(token)
+            previous_token = getattr(self._local, "token", None)
+            self._local.token = token
+            try:
+                if message.get("jsonrpc") != "2.0":
+                    raise JsonRpcError(
+                        ErrorCode.INVALID_REQUEST, "jsonrpc must be '2.0'"
+                    )
+                if method is None:
+                    raise JsonRpcError(
+                        ErrorCode.INVALID_REQUEST,
+                        "method must be a non-empty string",
+                    )
+                params = message.get("params") or {}
+                if not isinstance(params, dict):
+                    raise JsonRpcError(
+                        ErrorCode.INVALID_PARAMS, "params must be an object"
+                    )
+                result = self._dispatch(method, params)
+                # Cancellation that landed while a non-cooperative handler
+                # ran still wins over its result: the client has already
+                # abandoned this request.
+                token.raise_if_cancelled()
+            finally:
+                self._local.token = previous_token
+                if registered:
+                    with self._inflight_lock:
+                        tokens = self._inflight.get(message["id"], [])
+                        if token in tokens:
+                            tokens.remove(token)
+                        if not tokens:
+                            self._inflight.pop(message["id"], None)
+            if isinstance(result, dict) and result.get("isError") is True:
+                outcome = OUTCOME_TOOL_ERROR
+            if not is_notification:
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": message.get("id"),
+                    "result": result,
+                }
+        except RequestCancelledError as exc:
+            outcome = OUTCOME_CANCELLED
+            error_code = ErrorCode.REQUEST_CANCELLED
+            if not is_notification:
+                response = self._error(
+                    response_id, ErrorCode.REQUEST_CANCELLED,
+                    str(exc), {"reason": exc.reason} if exc.reason else None,
+                )
+        except JsonRpcError as exc:
+            outcome = OUTCOME_ERROR
+            error_code = exc.code
+            if not is_notification:
+                response = self._error(response_id, exc.code, exc.message, exc.data)
+        except Exception:  # pragma: no cover - defensive guard
+            traceback.print_exc()
+            outcome = OUTCOME_ERROR
+            error_code = ErrorCode.INTERNAL_ERROR
+            if not is_notification:
+                response = self._error(
+                    response_id, ErrorCode.INTERNAL_ERROR, "internal error"
+                )
+        self._metrics.record(
+            method=method,
+            tool=tool,
+            request_id=request_id,
+            notification=is_notification,
+            outcome=outcome,
+            error_code=error_code,
+            duration_ms=max(0.0, (self._clock() - start) * 1000.0),
+        )
+        return response
     @staticmethod
     def _error(request_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
         error: dict[str, Any] = {"code": code, "message": message}

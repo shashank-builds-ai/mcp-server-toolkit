@@ -58,6 +58,12 @@ Design choices worth noting:
   method/tool, bad params, not initialized) are JSON-RPC errors. Tool
   *execution* failures return a normal result with `isError: true`, so a
   model or client can read the failure and react — matching MCP semantics.
+- **Audit trail + metrics.** Every handled message (requests,
+  notifications, batch elements, malformed input) appends a bounded
+  audit event and updates per-method/per-tool counters with outcome
+  splits (ok / protocol error / tool `isError` / cancelled) and
+  durations. Events carry method, tool name, request id, outcome,
+  error code, and duration -- never params, arguments, or results.
 - **Sandboxed example tools.** `workspace_search` and `workspace://file/…`
   reads are confined to one directory; `../` traversal is rejected and
   covered by tests. The calculator parses an AST and whitelists
@@ -68,7 +74,7 @@ Design choices worth noting:
 ```bash
 pip install -e ".[dev]"     # or just use PYTHONPATH=src, no deps needed
 mcp-toolkit demo            # offline client <-> server demo
-python -m pytest -q         # 57 tests
+python -m pytest -q         # 67 tests
 ```
 
 Serve the example server the way an MCP host would launch it:
@@ -139,6 +145,39 @@ notification (call it from another thread while a request runs;
 that times out automatically sends a cancellation for its own id so
 the server stops work nobody is waiting for.
 
+## Audit trail and metrics
+
+`server.metrics()` returns a JSON-able snapshot and
+`server.audit_log()` the retained events, oldest first:
+
+```python
+server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                       "params": {"name": "add", "arguments": {"a": 1, "b": 2}}})
+server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                       "params": {"name": "nope", "arguments": {}}})
+
+metrics = server.metrics()
+print(metrics["totalRequests"], metrics["outcomes"])   # 3 {'ok': 2, 'error': 1}
+print(metrics["byTool"]["add"]["count"])               # 1
+print(metrics["byTool"]["nope"]["errors"])             # 1
+print(server.audit_log(limit=1))
+# [{'sequence': 3, 'method': 'tools/call', 'tool': 'nope', 'requestId': 3,
+#   'notification': False, 'outcome': 'error', 'errorCode': -32602,
+#   'durationMs': ...}]
+```
+
+Outcomes keep the protocol's two failure kinds distinct: `error` is a
+JSON-RPC protocol error, `tool_error` is a normal result with
+`isError: true`, and `cancelled` is `-32800`. Retention is bounded by
+`MCPServer(..., max_audit_events=1000)` (oldest events drop,
+`auditEventsDropped` counts them; `0` keeps counters only), aggregate
+counters are never dropped, `server.reset_metrics()` clears both
+(sequence numbers keep rising, so a gap marks the reset), and the
+duration clock is injectable (`clock=`) for deterministic tests.
+Arguments and results are deliberately never recorded, so the trail
+cannot become a second place secrets leak from.
+
 ## Demo transcript (real run)
 
 `mcp-toolkit demo` — client and example server in one process, sample
@@ -165,7 +204,7 @@ prompts/list -> ['summarize', 'code_review']
 tools/call calculator 1/0 -> isError=True: ZeroDivisionError: float division by zero
 ```
 
-## What's tested (57 tests)
+## What's tested (67 tests)
 
 - Handshake ordering (tools before `initialize` → `-32001`), capability
   shape, notifications producing no response, batch requests, malformed
@@ -182,6 +221,10 @@ tools/call calculator 1/0 -> isError=True: ZeroDivisionError: float division by 
   server (round-trip, `/health`, 404s).
 - Example-tool safety: calculator rejects code injection and huge
   exponents; workspace reads reject path traversal outside the sandbox.
+- Audit/metrics: outcome splits (ok/tool-error/protocol-error/
+  cancelled), per-method and per-tool counters, malformed and batch
+  messages audited, bounded retention with drop counting, injected-clock
+  durations, reset semantics, and arguments never appearing in the trail.
 
 ## Limitations
 
