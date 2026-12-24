@@ -57,10 +57,17 @@ def validate(schema: dict[str, Any], value: Any, path: str = "$") -> list[str]:
         for key, subschema in properties.items():
             if key in value:
                 errors.extend(validate(subschema, value[key], f"{path}.{key}"))
-        if schema.get("additionalProperties") is False:
+        additional = schema.get("additionalProperties")
+        if additional is False:
             for key in value:
                 if key not in properties:
                     errors.append(f"{path}.{key}: additional properties are not allowed")
+        elif isinstance(additional, dict):
+            # Schema form: every property not named in ``properties``
+            # must match it (the usual way to type a string-keyed map).
+            for key in value:
+                if key not in properties:
+                    errors.extend(validate(additional, value[key], f"{path}.{key}"))
 
     if isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:

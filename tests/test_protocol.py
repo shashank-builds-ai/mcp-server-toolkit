@@ -183,6 +183,23 @@ class ValidationTests(unittest.TestCase):
         self.assertTrue(validate({"enum": ["a"]}, "z"))
         self.assertTrue(validate({"type": "string", "pattern": "^x+$"}, "xy"))
 
+    def test_additional_properties_schema_types_map_values(self):
+        schema = {"type": "object",
+                  "additionalProperties": {"type": "integer", "minimum": 0}}
+        self.assertEqual(validate(schema, {"a": 1, "b": 2}), [])
+        errors = validate(schema, {"a": 1, "b": "x", "c": -1})
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(any(e.startswith("$.b") for e in errors))
+        self.assertTrue(any(e.startswith("$.c") for e in errors))
+
+    def test_additional_properties_schema_skips_named_properties(self):
+        schema = {"type": "object",
+                  "properties": {"name": {"type": "string"}},
+                  "additionalProperties": {"type": "integer"}}
+        # "name" is checked against its own schema only, not the map schema.
+        self.assertEqual(validate(schema, {"name": "Ada", "score": 3}), [])
+        self.assertTrue(validate(schema, {"name": "Ada", "score": "3"}))
+
 
 if __name__ == "__main__":
     unittest.main()

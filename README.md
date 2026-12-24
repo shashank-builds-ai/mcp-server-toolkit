@@ -74,7 +74,7 @@ Design choices worth noting:
 ```bash
 pip install -e ".[dev]"     # or just use PYTHONPATH=src, no deps needed
 mcp-toolkit demo            # offline client <-> server demo
-python -m pytest -q         # 67 tests
+python -m pytest -q         # 69 tests
 ```
 
 Serve the example server the way an MCP host would launch it:
@@ -204,7 +204,7 @@ prompts/list -> ['summarize', 'code_review']
 tools/call calculator 1/0 -> isError=True: ZeroDivisionError: float division by zero
 ```
 
-## What's tested (67 tests)
+## What's tested (69 tests)
 
 - Handshake ordering (tools before `initialize` → `-32001`), capability
   shape, notifications producing no response, batch requests, malformed
