@@ -51,7 +51,9 @@ Design choices worth noting:
   model), or over HTTP.
 - **Validation before execution.** Tool arguments are checked against
   each tool's JSON Schema (a small built-in validator: types, required,
-  `additionalProperties`, enums, ranges, patterns, nested objects/arrays)
+  `additionalProperties`, enums, ranges, patterns, nested objects/arrays,
+  `allOf`/`anyOf`/`oneOf`/`not` combinators, `multipleOf`, `uniqueItems`,
+  property-count and dependent-required constraints)
   and rejected with `-32602` plus per-field `validationErrors` — handlers
   never see malformed input.
 - **Two kinds of failure, kept distinct.** Protocol problems (unknown
@@ -74,7 +76,7 @@ Design choices worth noting:
 ```bash
 pip install -e ".[dev]"     # or just use PYTHONPATH=src, no deps needed
 mcp-toolkit demo            # offline client <-> server demo
-python -m pytest -q         # 69 tests
+python -m pytest -q         # 95 tests
 ```
 
 Serve the example server the way an MCP host would launch it:
@@ -204,13 +206,17 @@ prompts/list -> ['summarize', 'code_review']
 tools/call calculator 1/0 -> isError=True: ZeroDivisionError: float division by zero
 ```
 
-## What's tested (69 tests)
+## What's tested (95 tests)
 
 - Handshake ordering (tools before `initialize` → `-32001`), capability
   shape, notifications producing no response, batch requests, malformed
   requests and parse errors.
 - Tool listing/calling, unknown tools, schema validation failures with
   structured details, execution errors as `isError` results.
+- Validator combinators (`allOf`/`anyOf`/`oneOf`/`not`, including nested
+  in properties), `multipleOf`, `uniqueItems` with JSON equality
+  (`true` != `1`), property-count/dependent-required/property-name
+  constraints, and NaN/infinity rejection.
 - Resources and prompts, including missing-argument errors.
 - Cancellation: token semantics, a cooperative tool cancelled from
   another thread via `notifications/cancelled`, cancellation winning
@@ -232,7 +238,7 @@ tools/call calculator 1/0 -> isError=True: ZeroDivisionError: float division by 
   replacement for the official SDKs, and not verified against third-party
   MCP hosts.
 - The JSON Schema validator covers the common subset, not the full spec
-  (no `$ref`, `oneOf`/`anyOf`, formats, etc.).
+  (no `$ref`, formats, etc.).
 - HTTP transport is plain request/response: no sessions, SSE streaming,
   auth, or TLS. Bind it to localhost or put a real proxy in front.
 - Stdio client reads one response line per request (no interleaved
